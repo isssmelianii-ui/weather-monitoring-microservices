@@ -1,4 +1,4 @@
-﻿const express = require("express");
+const express = require("express");
 const mysql = require("mysql2/promise");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
@@ -28,6 +28,7 @@ async function initDbWithRetry() {
         database: process.env.MYSQL_DATABASE || "subscription_db",
         user: process.env.MYSQL_USER || "app_user",
         password: process.env.MYSQL_PASSWORD || "app_password",
+        allowPublicKeyRetrieval: true,
         waitForConnections: true,
         connectionLimit: 10,
       });
@@ -160,7 +161,7 @@ async function startRabbitConsumerWithRetry() {
           const cityName = data.city_name || cityKey;
           const [subs] = await pool.query("SELECT user_id FROM subscriptions WHERE city_key = ? AND is_active = TRUE", [cityKey]);
           const title = `Update Cuaca: ${cityName}`;
-          const message = `Suhu ${data.temperature_c}°C, kelembapan ${data.humidity_pct}%, kondisi ${data.condition}.`;
+          const message = `Suhu ${data.temperature_c}�C, kelembapan ${data.humidity_pct}%, kondisi ${data.condition}.`;
           for (const row of subs) {
             await pool.query("INSERT IGNORE INTO notifications (user_id, city_key, title, message, event_id) VALUES (?, ?, ?, ?, ?)", [row.user_id, cityKey, title, message, eventId]);
           }
