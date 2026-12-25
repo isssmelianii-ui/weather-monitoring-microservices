@@ -17,6 +17,16 @@ function logJson(level, event, message, reqId = "no-req-id", extra = {}) {
   console.log(JSON.stringify({ timestamp: new Date().toISOString(), level, service: "subscription-service", request_id: reqId, event, message, ...extra }));
 }
 
+function normalizeCityKey(value) {
+  return String(value || "")
+    .trim()
+    .toLowerCase()
+    .split(",")[0]
+    .replace(/\b(kota|kabupaten|kab\.?|di)\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 let pool;
 
 async function initDbWithRetry() {
@@ -102,11 +112,14 @@ app.post("/favorites", requireAuth, async (req, res) => {
   const { city_name } = req.body || {};
   if (!city_name) return res.status(400).json({ error: "city_name wajib diisi" });
   const cleanName = String(city_name).trim();
-  await pool.query("INSERT INTO favorites (user_id, city_key, city_name) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE city_name = VALUES(city_name)", [req.user.id, cleanName.toLowerCase(), cleanName]);
+  const cityKey = normalizeCityKey(cleanName) || cleanName.toLowerCase();
+  await pool.query("INSERT INTO favorites (user_id, city_key, city_name) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE city_name = VALUES(city_name)", [req.user.id, cityKey, cleanName]);
   res.status(201).json({ message: "Tersimpan" });
 });
 app.delete("/favorites/:cityKey", requireAuth, async (req, res) => {
-  await pool.query("DELETE FROM favorites WHERE user_id = ? AND city_key = ?", [req.user.id, String(req.params.cityKey).toLowerCase()]);
+  const rawKey = String(req.params.cityKey).toLowerCase();
+  const normKey = normalizeCityKey(rawKey);
+  await pool.query("DELETE FROM favorites WHERE user_id = ? AND (city_key = ? OR city_key = ?)", [req.user.id, rawKey, normKey]);
   res.json({ message: "Dihapus" });
 });
 
@@ -118,11 +131,14 @@ app.post("/subscriptions", requireAuth, async (req, res) => {
   const { city_name } = req.body || {};
   if (!city_name) return res.status(400).json({ error: "city_name wajib diisi" });
   const cleanName = String(city_name).trim();
-  await pool.query("INSERT INTO subscriptions (user_id, city_key, city_name, is_active) VALUES (?, ?, ?, TRUE) ON DUPLICATE KEY UPDATE is_active = TRUE, city_name = VALUES(city_name)", [req.user.id, cleanName.toLowerCase(), cleanName]);
+  const cityKey = normalizeCityKey(cleanName) || cleanName.toLowerCase();
+  await pool.query("INSERT INTO subscriptions (user_id, city_key, city_name, is_active) VALUES (?, ?, ?, TRUE) ON DUPLICATE KEY UPDATE is_active = TRUE, city_name = VALUES(city_name)", [req.user.id, cityKey, cleanName]);
   res.status(201).json({ message: "Langganan aktif" });
 });
 app.delete("/subscriptions/:cityKey", requireAuth, async (req, res) => {
-  await pool.query("UPDATE subscriptions SET is_active = FALSE WHERE user_id = ? AND city_key = ?", [req.user.id, String(req.params.cityKey).toLowerCase()]);
+  const rawKey = String(req.params.cityKey).toLowerCase();
+  const normKey = normalizeCityKey(rawKey);
+  await pool.query("UPDATE subscriptions SET is_active = FALSE WHERE user_id = ? AND (city_key = ? OR city_key = ?)", [req.user.id, rawKey, normKey]);
   res.json({ message: "Langganan nonaktif" });
 });
 
@@ -157,17 +173,40 @@ async function startRabbitConsumerWithRetry() {
           const event = JSON.parse(msg.content.toString());
           const eventId = event.event_id || `evt-${Date.now()}`;
           const data = event.data || {};
-          const cityKey = String(data.city_key || "").toLowerCase();
-          const cityName = data.city_name || cityKey;
-          const [subs] = await pool.query("SELECT user_id FROM subscriptions WHERE city_key = ? AND is_active = TRUE", [cityKey]);
+          const rawCityKey = String(data.city_key || "").trim().toLowerCase();
+          const normCityKey = normalizeCityKey(rawCityKey || data.city_name || "");
+          const cityName = data.city_name || rawCityKey;
+
+          const [subs] = await pool.query(
+            `SELECT DISTINCT user_id FROM subscriptions
+             WHERE is_active = TRUE
+               AND (
+                 LOWER(city_key) = ?
+                 OR LOWER(city_key) = ?
+                 OR LOWER(city_name) LIKE ?
+                 OR (? <> '' AND LOWER(city_key) LIKE ?)
+               )`,
+            [rawCityKey, normCityKey, `%${normCityKey}%`, normCityKey, `%${normCityKey}%`]
+          );
+
           const title = `Update Cuaca: ${cityName}`;
-          const message = `Suhu ${data.temperature_c}°C, kelembapan ${data.humidity_pct}%, kondisi ${data.condition}.`;
+          const message = `Suhu ${data.temperature_c}Â°C, kelembapan ${data.humidity_pct}%, kondisi ${data.condition}.`;
+
           for (const row of subs) {
-            await pool.query("INSERT IGNORE INTO notifications (user_id, city_key, title, message, event_id) VALUES (?, ?, ?, ?, ?)", [row.user_id, cityKey, title, message, eventId]);
+            await pool.query(
+              "INSERT IGNORE INTO notifications (user_id, city_key, title, message, event_id) VALUES (?, ?, ?, ?, ?)",
+              [row.user_id, normCityKey || rawCityKey, title, message, eventId]
+            );
           }
+
+          logJson("INFO", "event_consumed", `Event ${eventId} diproses untuk ${subs.length} subscriber`, eventId, {
+            city_key: normCityKey || rawCityKey,
+            subscribers: subs.length,
+          });
           ch.ack(msg);
         } catch (err) {
-          ch.nack(msg, false, true);
+          logJson("ERROR", "event_consume_failed", err.message || "Gagal memproses event", "consumer");
+          ch.nack(msg, false, false);
         }
       });
       conn.on("close", () => setTimeout(startRabbitConsumerWithRetry, 3000));
